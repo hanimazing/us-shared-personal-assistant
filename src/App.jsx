@@ -476,17 +476,45 @@ function parseICS(text) {
   return out;
 }
 
+/* Loads Google Identity Services (GIS) once and resolves when the OAuth2
+   token client API is available. Used for the real "Sign in with Google"
+   flow in the calendar's Google panel. */
+function loadGoogleScript() {
+  return new Promise((resolve, reject) => {
+    const ready = () => Boolean(window.google && window.google.accounts && window.google.accounts.oauth2);
+    if (ready()) { resolve(); return; }
+    if (!document.querySelector('script[src="https://accounts.google.com/gsi/client"]')) {
+      const s = document.createElement('script');
+      s.src = 'https://accounts.google.com/gsi/client';
+      s.async = true;
+      s.defer = true;
+      document.head.appendChild(s);
+    }
+    const t0 = Date.now();
+    const iv = setInterval(() => {
+      if (ready()) { clearInterval(iv); resolve(); }
+      else if (Date.now() - t0 > 20000) { clearInterval(iv); reject(new Error('Google sign-in did not load — check your connection and try again.')); }
+    }, 120);
+  });
+}
+
 function CalendarView({ data, patch, onAddEvent }) {
   const now = new Date();
   const [cursor, setCursor] = useState({ y: now.getFullYear(), m: now.getMonth() });
   const [selectedDateStr, setSelectedDateStr] = useState(todayStr());
   const [showGoogle, setShowGoogle] = useState(false);
-  const [gEmail, setGEmail] = useState('');
   const [gCalId, setGCalId] = useState('primary');
-  const [gKey, setGKey] = useState(getEnv('VITE_GOOGLE_CALENDAR_API_KEY') || '');
-  const [gToken, setGToken] = useState('');
+  const [gClientId, setGClientId] = useState(() => {
+    try { return localStorage.getItem('us_google_client_id') || getEnv('VITE_GOOGLE_CLIENT_ID') || ''; }
+    catch (e) { return getEnv('VITE_GOOGLE_CLIENT_ID') || ''; }
+  });
+  const [gConnectedEmail, setGConnectedEmail] = useState(() => {
+    try { return localStorage.getItem('us_google_email') || ''; } catch (e) { return ''; }
+  });
   const [gStatus, setGStatus] = useState('');
   const icsRef = useRef(null);
+  const gTokenRef = useRef(null);
+  const gTokenClientRef = useRef(null);
 
   const first = new Date(cursor.y, cursor.m, 1);
   const startOffset = first.getDay();
@@ -506,16 +534,89 @@ function CalendarView({ data, patch, onAddEvent }) {
     setCursor({ y: d.getFullYear(), m: d.getMonth() });
   };
 
-  async function fetchGoogle() {
+  function saveClientId(v) {
+    setGClientId(v);
+    try { localStorage.setItem('us_google_client_id', v.trim()); } catch (e) { /* noop */ }
+  }
+
+  function currentToken() {
+    const t = gTokenRef.current;
+    return t && t.token && Date.now() < t.expiresAt - 60000 ? t.token : '';
+  }
+
+  function requestToken(interactive) {
+    return new Promise((resolve, reject) => {
+      (async () => {
+        try {
+          if (!gClientId.trim()) { reject(new Error('Paste your Google Client ID first — it is the one-time setup key for this device.')); return; }
+          await loadGoogleScript();
+          if (!gTokenClientRef.current) {
+            gTokenClientRef.current = window.google.accounts.oauth2.initTokenClient({
+              client_id: gClientId.trim(),
+              scope: 'https://www.googleapis.com/auth/calendar',
+              callback: () => {}
+            });
+          }
+          const client = gTokenClientRef.current;
+          client.callback = (resp) => {
+            if (resp && resp.access_token) {
+              gTokenRef.current = { token: resp.access_token, expiresAt: Date.now() + Number(resp.expires_in || 3600) * 1000 };
+              resolve(resp.access_token);
+            } else {
+              reject(new Error((resp && resp.error) || 'Sign-in was cancelled.'));
+            }
+          };
+          client.error_callback = (err) => reject(new Error((err && err.type) || 'Sign-in failed.'));
+          client.requestAccessToken({ prompt: interactive ? 'consent' : '' });
+        } catch (e) { reject(e); }
+      })();
+    });
+  }
+
+  async function ensureToken(interactive) {
+    const t = currentToken();
+    return t || requestToken(interactive);
+  }
+
+  async function connectGoogle() {
+    setGStatus('Opening Google sign-in…');
+    try {
+      const token = await requestToken(true);
+      try {
+        const ui = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: 'Bearer ' + token } });
+        if (ui.ok) {
+          const info = await ui.json();
+          if (info.email) {
+            setGConnectedEmail(info.email);
+            try { localStorage.setItem('us_google_email', info.email); } catch (e) { /* noop */ }
+          }
+        }
+      } catch (e) { /* the account label is optional */ }
+      await fetchGoogle(token);
+    } catch (err) {
+      setGStatus('Could not connect: ' + err.message);
+    }
+  }
+
+  function disconnectGoogle() {
+    const t = currentToken();
+    try {
+      if (t && window.google && window.google.accounts && window.google.accounts.oauth2) {
+        window.google.accounts.oauth2.revoke(t, () => {});
+      }
+    } catch (e) { /* noop */ }
+    gTokenRef.current = null;
+    setGConnectedEmail('');
+    try { localStorage.removeItem('us_google_email'); } catch (e) { /* noop */ }
+    setGStatus('Disconnected from Google Calendar. Events already imported stay in the app until the next refresh.');
+  }
+
+  async function fetchGoogle(tokenOverride, excludeIds) {
     setGStatus('Fetching…');
     try {
+      const token = tokenOverride || (await ensureToken(false));
       const url = 'https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent(gCalId || 'primary') + '/events?maxResults=250&singleEvents=true&orderBy=startTime&timeMin=' + new Date().toISOString();
-      const headers = {};
-      let full = url;
-      if (gToken.trim()) headers['Authorization'] = 'Bearer ' + gToken.trim();
-      else if (gKey.trim()) full += '&key=' + encodeURIComponent(gKey.trim());
-      else { setGStatus('Add an API key or an OAuth access token first.'); return; }
-      const res = await fetch(full, { headers });
+      const res = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const json = await res.json();
       const fetched = (json.items || []).map((it) => {
@@ -529,15 +630,52 @@ function CalendarView({ data, patch, onAddEvent }) {
           category: 'Milestone',
           notes: it.description || '',
           image: 'star',
-          addedBy: gEmail || 'Google',
+          addedBy: gConnectedEmail || 'Google',
           source: 'google'
         };
       });
-      const kept = data.events.filter((e) => e.source !== 'google');
+      const kept = data.events.filter((e) => e.source !== 'google' && !(excludeIds && excludeIds.has(e.id)));
       patch({ events: [...kept, ...fetched] });
-      setGStatus('Imported ' + fetched.length + ' Google Calendar events.');
+      setGStatus('Synced ' + fetched.length + ' events from Google Calendar.');
     } catch (err) {
       setGStatus('Could not fetch: ' + err.message);
+    }
+  }
+
+  async function pushToGoogle(ev) {
+    try {
+      const token = await ensureToken(true);
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const pad = (n) => String(n).padStart(2, '0');
+      const body = { summary: ev.title, description: ev.notes || '' };
+      const m = String(ev.time || '').match(/(\d{1,2})(?::(\d{2}))?\s*([AaPp][Mm])?/);
+      if (m) {
+        let hh = parseInt(m[1], 10);
+        const mm = parseInt(m[2] || '0', 10);
+        const ap = (m[3] || '').toUpperCase();
+        if (ap === 'PM' && hh < 12) hh += 12;
+        if (ap === 'AM' && hh === 12) hh = 0;
+        const startLocal = ev.date + 'T' + pad(hh) + ':' + pad(mm) + ':00';
+        const endD = new Date(ev.date + 'T' + pad(hh) + ':' + pad(mm) + ':00');
+        endD.setHours(endD.getHours() + 1);
+        const endLocal = endD.getFullYear() + '-' + pad(endD.getMonth() + 1) + '-' + pad(endD.getDate()) + 'T' + pad(endD.getHours()) + ':' + pad(endD.getMinutes()) + ':00';
+        body.start = { dateTime: startLocal, timeZone: tz };
+        body.end = { dateTime: endLocal, timeZone: tz };
+      } else {
+        body.start = { date: ev.date };
+        body.end = { date: addDays(ev.date, 1) };
+      }
+      const res = await fetch('https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent(gCalId || 'primary') + '/events', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      setGStatus('Added "' + ev.title + '" to Google Calendar.');
+      await fetchGoogle(token, new Set([ev.id]));
+    } catch (err) {
+      window.open(googleTemplateUrl(ev), '_blank');
+      setGStatus('Direct push did not go through (' + err.message + ') — opened Google Calendar pre-filled instead.');
     }
   }
 
@@ -564,20 +702,31 @@ function CalendarView({ data, patch, onAddEvent }) {
 
       {showGoogle && (
         <Card className="mb-4">
-          <CardTitle icon={<Cloud className="text-[#7C3AED]" size={19} />}>Two-Way Google Calendar</CardTitle>
+          <CardTitle icon={<Cloud className="text-[#7C3AED]" size={19} />}>Google Calendar — Live Sync</CardTitle>
+          {gConnectedEmail ? (
+            <p className="mb-3 text-sm text-[#4B5563]">Connected as <b>{gConnectedEmail}</b>. Refresh pulls your Google events in, and the “Send to Google Cal” button on any app event adds it straight to your Google Calendar.</p>
+          ) : (
+            <p className="mb-3 text-sm text-[#4B5563]">Sign in with Google and this calendar stays in sync — your Google events flow in, and app events can be pushed out. One-time only: paste your Google Client ID below; it stays saved on this device.</p>
+          )}
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <input value={gEmail} onChange={(e) => setGEmail(e.target.value)} placeholder="Google email" className="rounded-xl border border-[#DDD4EE] bg-[#FAF7FF] px-3 py-2 text-sm outline-none focus:border-[#7C3AED]" />
+            <input value={gClientId} onChange={(e) => saveClientId(e.target.value)} placeholder="Google Client ID (one-time setup)" className="rounded-xl border border-[#DDD4EE] bg-[#FAF7FF] px-3 py-2 text-sm outline-none focus:border-[#7C3AED]" />
             <input value={gCalId} onChange={(e) => setGCalId(e.target.value)} placeholder="Calendar ID (primary)" className="rounded-xl border border-[#DDD4EE] bg-[#FAF7FF] px-3 py-2 text-sm outline-none focus:border-[#7C3AED]" />
-            <input value={gKey} onChange={(e) => setGKey(e.target.value)} placeholder="Google API key (optional)" className="rounded-xl border border-[#DDD4EE] bg-[#FAF7FF] px-3 py-2 text-sm outline-none focus:border-[#7C3AED]" />
-            <input value={gToken} onChange={(e) => setGToken(e.target.value)} placeholder="OAuth access token (ya29…)" className="rounded-xl border border-[#DDD4EE] bg-[#FAF7FF] px-3 py-2 text-sm outline-none focus:border-[#7C3AED]" />
           </div>
           <div className="mt-3 flex flex-wrap gap-2">
-            <button onClick={fetchGoogle} className="rounded-xl bg-[#7C3AED] px-3 py-2 text-sm font-semibold text-white hover:bg-[#6D28D9]">Fetch live events</button>
+            {!gConnectedEmail && (
+              <button onClick={connectGoogle} className="rounded-xl bg-[#7C3AED] px-3 py-2 text-sm font-semibold text-white hover:bg-[#6D28D9]">Connect Google Calendar</button>
+            )}
+            {gConnectedEmail && (
+              <button onClick={() => fetchGoogle()} className="rounded-xl bg-[#7C3AED] px-3 py-2 text-sm font-semibold text-white hover:bg-[#6D28D9]">Refresh events</button>
+            )}
+            {gConnectedEmail && (
+              <button onClick={disconnectGoogle} className="rounded-xl border border-[#DDD4EE] bg-white px-3 py-2 text-sm font-semibold text-[#2B2E38] hover:border-[#7C3AED]">Disconnect</button>
+            )}
             <button onClick={() => icsRef.current && icsRef.current.click()} className="inline-flex items-center gap-1 rounded-xl bg-[#2B2E38] px-3 py-2 text-sm font-semibold text-white hover:bg-[#1E2028]"><Upload size={14} /> Import .ics file</button>
             <input ref={icsRef} type="file" accept=".ics,text/calendar" className="hidden" onChange={(e) => { if (e.target.files && e.target.files[0]) importICS(e.target.files[0]); }} />
           </div>
           {gStatus && <p className="mt-2 text-sm text-[#4B5563]">{gStatus}</p>}
-          <p className="mt-1 text-xs text-[#6B7280]">Push the other way with the “Send to Google Cal” button on any event — it opens Google Calendar pre-filled.</p>
+          <p className="mt-1 text-xs text-[#6B7280]">No Client ID yet? It is a free key from Google Cloud Console — Muse can create it with you in about 10 minutes.</p>
         </Card>
       )}
 
@@ -616,7 +765,7 @@ function CalendarView({ data, patch, onAddEvent }) {
           <CardTitle icon={<CalendarDays className="text-[#7C3AED]" size={19} />}>Selected Day Agenda</CardTitle>
           <p className="mb-3 text-sm font-semibold text-[#5B21B6]">{fmtDateLong(selectedDateStr)}</p>
           <div className="space-y-3">
-            {dayEvents.map((ev) => <EventCard key={ev.id} ev={ev} onSendGoogle={(e) => window.open(googleTemplateUrl(e), '_blank')} />)}
+            {dayEvents.map((ev) => <EventCard key={ev.id} ev={ev} onSendGoogle={ev.source === 'google' ? undefined : (e) => pushToGoogle(e)} />)}
             {dayEvents.length === 0 && <p className="text-sm text-[#6B7280]">Nothing on this day yet.</p>}
           </div>
         </Card>
