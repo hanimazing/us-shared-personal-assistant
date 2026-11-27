@@ -279,7 +279,7 @@ function EventPhoto({ ev, className }) {
   );
 }
 
-function EventCard({ ev, onSendGoogle }) {
+function EventCard({ ev, onSendGoogle, onEdit, onDelete }) {
   return (
     <div className="overflow-hidden rounded-2xl border border-[#DDD4EE] bg-white shadow-sm">
       <EventPhoto ev={ev} />
@@ -291,10 +291,24 @@ function EventCard({ ev, onSendGoogle }) {
         <p className="mt-1 flex items-center gap-1 text-xs text-[#4B5563]"><Clock size={12} /> {fmtDate(ev.date)}{ev.time ? ' • ' + ev.time : ''}</p>
         <p className="text-xs text-[#6B7280]">Added by {ev.addedBy}</p>
         {ev.notes && <p className="mt-1 text-xs text-[#4B5563]">{ev.notes}</p>}
-        {onSendGoogle && (
-          <button onClick={() => onSendGoogle(ev)} className="mt-2 inline-flex items-center gap-1 rounded-lg bg-[#2B2E38] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1E2028]">
-            <ExternalLink size={12} /> Send to Google Cal
-          </button>
+        {(onSendGoogle || onEdit || onDelete) && (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {onSendGoogle && (
+              <button onClick={() => onSendGoogle(ev)} className="inline-flex items-center gap-1 rounded-lg bg-[#2B2E38] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1E2028]">
+                <ExternalLink size={12} /> Send to Google Cal
+              </button>
+            )}
+            {onEdit && (
+              <button onClick={() => onEdit(ev)} className="inline-flex items-center gap-1 rounded-lg bg-[#7C3AED] px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-[#6D28D9]">
+                Edit
+              </button>
+            )}
+            {onDelete && (
+              <button onClick={() => onDelete(ev)} className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100">
+                <Trash2 size={12} /> Delete
+              </button>
+            )}
+          </div>
         )}
       </div>
     </div>
@@ -501,7 +515,7 @@ function loadGoogleScript() {
   });
 }
 
-function CalendarView({ data, patch, onAddEvent }) {
+function CalendarView({ data, patch, activeUser }) {
   const now = new Date();
   const [cursor, setCursor] = useState({ y: now.getFullYear(), m: now.getMonth() });
   const [selectedDateStr, setSelectedDateStr] = useState(todayStr());
@@ -521,6 +535,7 @@ function CalendarView({ data, patch, onAddEvent }) {
   const icsRef = useRef(null);
   const gTokenRef = useRef(null);
   const gTokenClientRef = useRef(null);
+  const [modal, setModal] = useState(null);
 
   const first = new Date(cursor.y, cursor.m, 1);
   const startOffset = first.getDay();
@@ -648,33 +663,37 @@ function CalendarView({ data, patch, onAddEvent }) {
     }
   }
 
+  function buildGoogleBody(ev) {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const pad = (n) => String(n).padStart(2, '0');
+    const body = { summary: ev.title, description: ev.notes || '' };
+    const m = String(ev.time || '').match(/(\d{1,2})(?::(\d{2}))?\s*([AaPp][Mm])?/);
+    if (m) {
+      let hh = parseInt(m[1], 10);
+      const mm = parseInt(m[2] || '0', 10);
+      const ap = (m[3] || '').toUpperCase();
+      if (ap === 'PM' && hh < 12) hh += 12;
+      if (ap === 'AM' && hh === 12) hh = 0;
+      const startLocal = ev.date + 'T' + pad(hh) + ':' + pad(mm) + ':00';
+      const endD = new Date(ev.date + 'T' + pad(hh) + ':' + pad(mm) + ':00');
+      endD.setHours(endD.getHours() + 1);
+      const endLocal = endD.getFullYear() + '-' + pad(endD.getMonth() + 1) + '-' + pad(endD.getDate()) + 'T' + pad(endD.getHours()) + ':' + pad(endD.getMinutes()) + ':00';
+      body.start = { dateTime: startLocal, timeZone: tz };
+      body.end = { dateTime: endLocal, timeZone: tz };
+    } else {
+      body.start = { date: ev.date };
+      body.end = { date: addDays(ev.date, 1) };
+    }
+    return body;
+  }
+
   async function pushToGoogle(ev) {
     try {
       const token = await ensureToken(true);
-      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-      const pad = (n) => String(n).padStart(2, '0');
-      const body = { summary: ev.title, description: ev.notes || '' };
-      const m = String(ev.time || '').match(/(\d{1,2})(?::(\d{2}))?\s*([AaPp][Mm])?/);
-      if (m) {
-        let hh = parseInt(m[1], 10);
-        const mm = parseInt(m[2] || '0', 10);
-        const ap = (m[3] || '').toUpperCase();
-        if (ap === 'PM' && hh < 12) hh += 12;
-        if (ap === 'AM' && hh === 12) hh = 0;
-        const startLocal = ev.date + 'T' + pad(hh) + ':' + pad(mm) + ':00';
-        const endD = new Date(ev.date + 'T' + pad(hh) + ':' + pad(mm) + ':00');
-        endD.setHours(endD.getHours() + 1);
-        const endLocal = endD.getFullYear() + '-' + pad(endD.getMonth() + 1) + '-' + pad(endD.getDate()) + 'T' + pad(endD.getHours()) + ':' + pad(endD.getMinutes()) + ':00';
-        body.start = { dateTime: startLocal, timeZone: tz };
-        body.end = { dateTime: endLocal, timeZone: tz };
-      } else {
-        body.start = { date: ev.date };
-        body.end = { date: addDays(ev.date, 1) };
-      }
       const res = await fetch('https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent(gCalId || 'primary') + '/events', {
         method: 'POST',
         headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
+        body: JSON.stringify(buildGoogleBody(ev))
       });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       setGStatus('Added "' + ev.title + '" to Google Calendar.');
@@ -682,6 +701,60 @@ function CalendarView({ data, patch, onAddEvent }) {
     } catch (err) {
       window.open(googleTemplateUrl(ev), '_blank');
       setGStatus('Direct push did not go through (' + err.message + ') — opened Google Calendar pre-filled instead.');
+    }
+  }
+
+  async function updateGoogleEvent(ev) {
+    const token = await ensureToken(true);
+    const googleId = String(ev.id).replace(/^g-/, '');
+    const res = await fetch('https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent(gCalId || 'primary') + '/events/' + encodeURIComponent(googleId), {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildGoogleBody(ev))
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    await fetchGoogle(token);
+  }
+
+  async function deleteEvent(ev) {
+    if (!window.confirm('Delete "' + ev.title + '"?' + (ev.source === 'google' ? ' This also deletes it from your Google Calendar.' : ''))) return;
+    if (ev.source === 'google') {
+      try {
+        const token = await ensureToken(true);
+        const googleId = String(ev.id).replace(/^g-/, '');
+        const res = await fetch('https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent(gCalId || 'primary') + '/events/' + encodeURIComponent(googleId), {
+          method: 'DELETE',
+          headers: { Authorization: 'Bearer ' + token }
+        });
+        if (!res.ok && res.status !== 410) throw new Error('HTTP ' + res.status);
+        patch({ events: data.events.filter((e) => e.id !== ev.id) });
+        setGStatus('Deleted "' + ev.title + '" from the app and Google Calendar.');
+      } catch (err) {
+        patch({ events: data.events.filter((e) => e.id !== ev.id) });
+        setGStatus('Removed "' + ev.title + '" here, but Google did not confirm the delete (' + err.message + ') — it may still be on your Google Calendar and could reappear on the next refresh.');
+      }
+    } else {
+      patch({ events: data.events.filter((e) => e.id !== ev.id) });
+      setGStatus('Deleted "' + ev.title + '".');
+    }
+  }
+
+  async function handleSaveEvent(saved) {
+    const isEdit = Boolean(modal && modal.mode === 'edit');
+    setModal(null);
+    if (!isEdit) {
+      patch({ events: [...data.events, saved] });
+      return;
+    }
+    patch({ events: data.events.map((e) => (e.id === saved.id ? saved : e)) });
+    if (saved.source === 'google') {
+      setGStatus('Saving your edit to Google Calendar…');
+      try {
+        await updateGoogleEvent(saved);
+        setGStatus('Updated "' + saved.title + '" in the app and Google Calendar.');
+      } catch (err) {
+        setGStatus('Edit saved in the app, but Google did not accept it (' + err.message + '). It may revert on the next refresh — try Refresh while connected.');
+      }
     }
   }
 
@@ -702,7 +775,7 @@ function CalendarView({ data, patch, onAddEvent }) {
         <h2 className="text-xl font-bold text-[#1F242D]">{monthName}</h2>
         <button onClick={() => move(1)} className="rounded-xl border border-[#DDD4EE] bg-white p-2 hover:border-[#7C3AED]"><ChevronRight size={18} /></button>
         <button onClick={() => { const n = new Date(); setCursor({ y: n.getFullYear(), m: n.getMonth() }); setSelectedDateStr(todayStr()); }} className="rounded-xl bg-[#2B2E38] px-3 py-2 text-sm font-semibold text-white hover:bg-[#1E2028]">Today</button>
-        <button onClick={onAddEvent} className="rounded-xl bg-[#7C3AED] px-3 py-2 text-sm font-semibold text-white hover:bg-[#6D28D9]">+ Add Event</button>
+        <button onClick={() => setModal({ mode: 'add' })} className="rounded-xl bg-[#7C3AED] px-3 py-2 text-sm font-semibold text-white hover:bg-[#6D28D9]">+ Add Event</button>
         <button onClick={() => setShowGoogle(!showGoogle)} className="inline-flex items-center gap-1 rounded-xl border border-[#DDD4EE] bg-white px-3 py-2 text-sm font-semibold text-[#2B2E38] hover:border-[#7C3AED]"><RefreshCw size={14} /> Connect Google Calendar</button>
       </div>
 
@@ -771,11 +844,15 @@ function CalendarView({ data, patch, onAddEvent }) {
           <CardTitle icon={<CalendarDays className="text-[#7C3AED]" size={19} />}>Selected Day Agenda</CardTitle>
           <p className="mb-3 text-sm font-semibold text-[#5B21B6]">{fmtDateLong(selectedDateStr)}</p>
           <div className="space-y-3">
-            {dayEvents.map((ev) => <EventCard key={ev.id} ev={ev} onSendGoogle={ev.source === 'google' ? undefined : (e) => pushToGoogle(e)} />)}
+            {dayEvents.map((ev) => <EventCard key={ev.id} ev={ev} onSendGoogle={ev.source === 'google' ? undefined : (e) => pushToGoogle(e)} onEdit={(e) => setModal({ mode: 'edit', ev: e })} onDelete={(e) => deleteEvent(e)} />)}
             {dayEvents.length === 0 && <p className="text-sm text-[#6B7280]">Nothing on this day yet.</p>}
           </div>
         </Card>
       </div>
+      {modal && (
+        <AddEventModal activeUser={activeUser} initial={modal.mode === 'edit' ? modal.ev : null}
+          onClose={() => setModal(null)} onSave={handleSaveEvent} />
+      )}
     </div>
   );
 }
@@ -1125,13 +1202,13 @@ function LoveNotesView({ data, activeUser, patch }) {
 /* ------------------------------------------------------------------ */
 /* MODALS                                                              */
 /* ------------------------------------------------------------------ */
-function AddEventModal({ activeUser, onClose, onSave }) {
-  const [title, setTitle] = useState('');
-  const [date, setDate] = useState(todayStr());
-  const [time, setTime] = useState('');
-  const [category, setCategory] = useState('Music & Jam');
-  const [notes, setNotes] = useState('');
-  const [image, setImage] = useState('stage');
+function AddEventModal({ activeUser, onClose, onSave, initial }) {
+  const [title, setTitle] = useState(initial ? initial.title || '' : '');
+  const [date, setDate] = useState(initial ? initial.date || todayStr() : todayStr());
+  const [time, setTime] = useState(initial ? initial.time || '' : '');
+  const [category, setCategory] = useState(initial ? initial.category || 'Music & Jam' : 'Music & Jam');
+  const [notes, setNotes] = useState(initial ? initial.notes || '' : '');
+  const [image, setImage] = useState(initial ? initial.image || 'stage' : 'stage');
   function onFile(file) {
     const reader = new FileReader();
     reader.onload = () => setImage(String(reader.result));
@@ -1141,7 +1218,7 @@ function AddEventModal({ activeUser, onClose, onSave }) {
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
       <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl bg-white p-5" onClick={(e) => e.stopPropagation()}>
         <div className="mb-3 flex items-center justify-between">
-          <h3 className="text-lg font-bold">Add Event</h3>
+          <h3 className="text-lg font-bold">{initial ? 'Edit Event' : 'Add Event'}</h3>
           <button onClick={onClose}><X size={20} /></button>
         </div>
         <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Event title" className="mb-2 w-full rounded-xl border border-[#DDD4EE] bg-[#FAF7FF] px-3 py-2 text-sm outline-none focus:border-[#7C3AED]" />
@@ -1163,8 +1240,8 @@ function AddEventModal({ activeUser, onClose, onSave }) {
           <Upload size={16} /> {image.startsWith('data:') ? 'Custom photo attached ✓' : '…or upload a photo from this device'}
           <input type="file" accept="image/*" className="hidden" onChange={(e) => { if (e.target.files && e.target.files[0]) onFile(e.target.files[0]); }} />
         </label>
-        <button onClick={() => { if (title.trim()) onSave({ id: uid(), title: title.trim(), date, time: time.trim(), category, notes: notes.trim(), image, addedBy: activeUser, source: 'us' }); }}
-          className="w-full rounded-xl bg-[#7C3AED] px-3 py-2.5 text-sm font-semibold text-white hover:bg-[#6D28D9]">Add Event</button>
+        <button onClick={() => { if (title.trim()) onSave({ ...(initial || {}), id: initial ? initial.id : uid(), title: title.trim(), date, time: time.trim(), category, notes: notes.trim(), image, addedBy: initial ? initial.addedBy : activeUser, source: initial ? initial.source : 'us' }); }}
+          className="w-full rounded-xl bg-[#7C3AED] px-3 py-2.5 text-sm font-semibold text-white hover:bg-[#6D28D9]">{initial ? 'Save Changes' : 'Add Event'}</button>
       </div>
     </div>
   );
@@ -1240,7 +1317,6 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('hub');
   const [vaultFolder, setVaultFolder] = useState(null);
   const [showSettings, setShowSettings] = useState(false);
-  const [showAddEvent, setShowAddEvent] = useState(false);
   const [firebaseReady] = useState(() => Boolean(getEnv('VITE_FIREBASE_API_KEY') && getEnv('VITE_FIREBASE_PROJECT_ID')));
 
   /* persist on every change */
@@ -1339,7 +1415,7 @@ export default function App() {
             go={setActiveTab} openFolder={(f) => { setVaultFolder(f); setActiveTab('vault'); }} />
         )}
         {activeTab === 'calendar' && (
-          <CalendarView data={data} patch={patch} onAddEvent={() => setShowAddEvent(true)} />
+          <CalendarView data={data} patch={patch} activeUser={activeUser} />
         )}
         {activeTab === 'lists' && <ListsView data={data} activeUser={activeUser} patch={patch} />}
         {activeTab === 'finances' && <FinancesView data={data} activeUser={activeUser} patch={patch} />}
@@ -1353,10 +1429,6 @@ export default function App() {
 
       {showSettings && (
         <CloudAndGitHubModal spaceCode={spaceCode} onSwitchSpace={switchSpace} data={data} firebaseReady={firebaseReady} onClose={() => setShowSettings(false)} />
-      )}
-      {showAddEvent && (
-        <AddEventModal activeUser={activeUser} onClose={() => setShowAddEvent(false)}
-          onSave={(ev) => { patch({ events: [...data.events, ev] }); setShowAddEvent(false); }} />
       )}
     </div>
   );
