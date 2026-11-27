@@ -25,6 +25,9 @@ function getEnv(key) {
 }
 
 const DEFAULT_SPACE = 'JOSH-AND-ME-2026';
+/* Public OAuth client ID for the "Us App" Google Cloud project (us-app-516017).
+   Client IDs are public identifiers, safe to ship in client code. */
+const DEFAULT_GOOGLE_CLIENT_ID = '636482152638-q9r0a2n9i8d94426pred6sm763d8brv8.apps.googleusercontent.com';
 const uid = () => Math.random().toString(36).slice(2, 10);
 const money = (n) => '$' + Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 const cents = (c) => (c == null ? '' : '$' + (c / 100).toFixed(2));
@@ -505,8 +508,11 @@ function CalendarView({ data, patch, onAddEvent }) {
   const [showGoogle, setShowGoogle] = useState(false);
   const [gCalId, setGCalId] = useState('primary');
   const [gClientId, setGClientId] = useState(() => {
-    try { return localStorage.getItem('us_google_client_id') || getEnv('VITE_GOOGLE_CLIENT_ID') || ''; }
-    catch (e) { return getEnv('VITE_GOOGLE_CLIENT_ID') || ''; }
+    const baked = getEnv('VITE_GOOGLE_CLIENT_ID') || DEFAULT_GOOGLE_CLIENT_ID;
+    try {
+      const stored = localStorage.getItem('us_google_client_id') || '';
+      return stored.includes('.apps.googleusercontent.com') ? stored : baked;
+    } catch (e) { return baked; }
   });
   const [gConnectedEmail, setGConnectedEmail] = useState(() => {
     try { return localStorage.getItem('us_google_email') || ''; } catch (e) { return ''; }
