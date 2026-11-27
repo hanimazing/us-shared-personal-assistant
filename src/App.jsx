@@ -128,7 +128,7 @@ function seedData() {
     savingsGoalName: 'Home Studio Gear & Salem Autumn Trip',
     documents: [
       { id: uid(), folder: 'ids', name: 'Driver’s Licenses (both)', desc: 'Scans of both licenses', image: null, date: addDays(t, -30) },
-      { id: uid(), folder: 'legal', name: 'Lease — 614 Martha Ave', desc: 'Current rental lease', image: null, date: addDays(t, -60) },
+      { id: uid(), folder: 'legal', name: 'Lease — Current Rental', desc: 'Current rental lease', image: null, date: addDays(t, -60) },
       { id: uid(), folder: 'medical', name: 'Vaccination Records', desc: 'Family immunization cards', image: null, date: addDays(t, -45) },
       { id: uid(), folder: 'misc', name: 'Stage Tech Rider', desc: 'Standard rider for gigs', image: null, date: addDays(t, -12) }
     ],
